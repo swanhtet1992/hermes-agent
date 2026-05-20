@@ -558,6 +558,118 @@ class TestToolCallOutputBackfill:
         }]
 
 
+class TestSerializeAssistantMessageReasoning:
+    """``_serialize_assistant_message`` should surface reasoning regardless of
+    which field the upstream provider populated. Without this, models that use
+    the DeepSeek ``reasoning_content`` convention (LM Studio, Moonshot, Qwen3
+    thinking) show ``reasoning: None`` on every ``LLM call N`` observation.
+    """
+
+    def _make_mod(self):
+        sys.modules.pop("plugins.observability.langfuse", None)
+        return importlib.import_module("plugins.observability.langfuse")
+
+    class _Msg:
+        """Minimal stand-in for ``NormalizedResponse`` / OpenAI message."""
+        def __init__(self, **fields):
+            self.content = fields.pop("content", None)
+            self.tool_calls = fields.pop("tool_calls", None)
+            for k, v in fields.items():
+                setattr(self, k, v)
+
+    def test_top_level_reasoning_captured(self):
+        mod = self._make_mod()
+        out = mod._serialize_assistant_message(
+            self._Msg(content="hi", reasoning="thinking step one")
+        )
+        assert out["reasoning"] == "thinking step one"
+        assert out["content"] == "hi"
+
+    def test_reasoning_content_captured_when_top_level_absent(self):
+        # The Qwen3-on-LM-Studio case: only reasoning_content is set.
+        mod = self._make_mod()
+        out = mod._serialize_assistant_message(
+            self._Msg(content="42", reasoning_content="here is my thinking")
+        )
+        assert out["reasoning"] == "here is my thinking"
+
+    def test_reasoning_details_summary_captured(self):
+        # OpenRouter unified format.
+        mod = self._make_mod()
+        msg = self._Msg(
+            content="answer",
+            reasoning_details=[
+                {"type": "reasoning.summary", "summary": "step A"},
+                {"type": "reasoning.summary", "summary": "step B"},
+            ],
+        )
+        out = mod._serialize_assistant_message(msg)
+        assert out["reasoning"] == "step A\n\nstep B"
+
+    def test_reasoning_details_falls_back_through_keys(self):
+        # Different providers put the text under different keys.
+        mod = self._make_mod()
+        msg = self._Msg(
+            reasoning_details=[
+                {"thinking": "via thinking key"},
+                {"content": "via content key"},
+                {"text": "via text key"},
+            ],
+        )
+        out = mod._serialize_assistant_message(msg)
+        assert out["reasoning"] == "via thinking key\n\nvia content key\n\nvia text key"
+
+    def test_duplicate_reasoning_not_repeated(self):
+        # DeepSeek-style providers may echo the same text on both
+        # ``reasoning`` and ``reasoning_content``; emit it once.
+        mod = self._make_mod()
+        same = "shared chain-of-thought"
+        out = mod._serialize_assistant_message(
+            self._Msg(reasoning=same, reasoning_content=same)
+        )
+        assert out["reasoning"] == same
+
+    def test_no_reasoning_returns_none(self):
+        mod = self._make_mod()
+        out = mod._serialize_assistant_message(self._Msg(content="just answer"))
+        assert out["reasoning"] is None
+
+    def test_empty_strings_are_skipped(self):
+        mod = self._make_mod()
+        out = mod._serialize_assistant_message(
+            self._Msg(reasoning="", reasoning_content="   ")
+        )
+        assert out["reasoning"] is None
+
+    def test_non_string_reasoning_ignored(self):
+        # Defensive: don't crash if a provider returns a dict/list here.
+        mod = self._make_mod()
+        out = mod._serialize_assistant_message(
+            self._Msg(reasoning={"unexpected": "shape"}, reasoning_content="actual text")
+        )
+        assert out["reasoning"] == "actual text"
+
+    def test_reasoning_details_non_list_ignored(self):
+        mod = self._make_mod()
+        out = mod._serialize_assistant_message(
+            self._Msg(reasoning_details="not-a-list", reasoning_content="text")
+        )
+        assert out["reasoning"] == "text"
+
+    def test_reasoning_details_empty_summary_skipped(self):
+        mod = self._make_mod()
+        msg = self._Msg(
+            reasoning="real text",
+            reasoning_details=[
+                {"summary": ""},
+                {"summary": None},
+                {"type": "reasoning.summary"},  # no extractable field
+            ],
+        )
+        out = mod._serialize_assistant_message(msg)
+        assert out["reasoning"] == "real text"
+
+
 class TestToolObservationKeying:
     """Tests for pre/post tool_call observation matching when tool_call_id is absent."""
 

@@ -469,10 +469,58 @@ def _serialize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
     return serialized
 
 
+def _extract_message_reasoning(message: Any) -> Optional[str]:
+    """Extract reasoning from an assistant message across provider conventions.
+
+    Providers expose chain-of-thought in three places, and Hermes'
+    ``NormalizedResponse`` preserves whichever the upstream API used:
+
+    * ``reasoning`` (top-level) — OpenAI-compat reasoning models, Gemini.
+    * ``reasoning_content`` — DeepSeek / Moonshot / Qwen / LM Studio convention,
+      surfaced as a property on ``NormalizedResponse`` reading from
+      ``provider_data["reasoning_content"]``.
+    * ``reasoning_details`` — OpenRouter unified array of
+      ``{"type": ..., "summary"|"thinking"|"content"|"text": ...}`` objects.
+
+    Same precedence as ``agent.auxiliary_client.extract_content_or_reasoning``
+    and ``run_agent.AgentLoop._extract_reasoning``. Without this, models that
+    emit reasoning via ``reasoning_content`` (notably Qwen3 thinking models on
+    LM Studio) show ``reasoning: None`` on every ``LLM call N`` observation
+    even though Hermes itself captures the text.
+    """
+    parts: list[str] = []
+
+    for field in ("reasoning", "reasoning_content"):
+        val = getattr(message, field, None)
+        if isinstance(val, str) and val.strip() and val not in parts:
+            parts.append(val.strip())
+
+    details = getattr(message, "reasoning_details", None)
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            summary = (
+                detail.get("summary")
+                or detail.get("thinking")
+                or detail.get("content")
+                or detail.get("text")
+            )
+            if not summary:
+                continue
+            text = summary.strip() if isinstance(summary, str) else str(summary)
+            if text and text not in parts:
+                parts.append(text)
+
+    if not parts:
+        return None
+    return "\n\n".join(parts)
+
+
 def _serialize_assistant_message(message: Any) -> dict[str, Any]:
     return {
         "content": _safe_value(getattr(message, "content", None)),
-        "reasoning": _safe_value(getattr(message, "reasoning", None)),
+        "reasoning": _safe_value(_extract_message_reasoning(message)),
         "tool_calls": _serialize_tool_calls(getattr(message, "tool_calls", None)),
     }
 
